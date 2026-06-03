@@ -19,6 +19,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 from typing import Callable, Optional, Union
 
 import torch
@@ -44,6 +45,32 @@ from .configuration_gemma import GemmaConfig
 
 
 logger = logging.get_logger(__name__)
+
+_VLA_QUANT_DUMPS: dict[str, object] = {}
+_VLA_QUANT_STEP = -1
+
+
+def _vla_quant_log(component: str, step: int, tensor: torch.Tensor) -> None:
+    dump_path = os.environ.get("VLA_QUANT_DUMP_NPZ")
+    if not dump_path:
+        return
+    max_steps = int(os.environ.get("VLA_QUANT_MAX_STEPS", "12"))
+    if step < 0 or step >= max_steps:
+        return
+    max_values = int(os.environ.get("VLA_QUANT_MAX_VALUES", "65536"))
+    x = tensor.detach().float().reshape(-1)
+    if x.numel() > max_values:
+        stride = max(1, x.numel() // max_values)
+        x = x[::stride][:max_values]
+    _VLA_QUANT_DUMPS[f"{component}__step{step}"] = x.cpu().numpy()
+    try:
+        import numpy as np
+
+        os.makedirs(os.path.dirname(dump_path), exist_ok=True)
+        np.savez_compressed(dump_path, **_VLA_QUANT_DUMPS)
+    except Exception as exc:  # pragma: no cover - diagnostic path only
+        if os.environ.get("VLA_QUANT_VERBOSE"):
+            print(f"[vla_quant] failed to write {dump_path}: {exc}", flush=True)
 
 
 class GemmaRMSNorm(nn.Module):
@@ -300,14 +327,30 @@ class GemmaAttention(nn.Module):
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         # Use cache if provided
+        quant_component = None
         if past_key_value is not None:
             if use_cache:
                 # sin and cos are specific to RoPE models; cache_position needed for the static cache
                 cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
                 key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+                quant_component = "pi05_prefix"
             else:
                 key_states = torch.cat([past_key_value[self.layer_idx][0], key_states], dim=2)
                 value_states = torch.cat([past_key_value[self.layer_idx][1], value_states], dim=2)
+                quant_component = "pi05_action"
+
+        selected_layers = {
+            int(x)
+            for x in os.environ.get("VLA_QUANT_LAYERS", "0").split(",")
+            if x.strip().lstrip("-").isdigit()
+        }
+        if quant_component and self.layer_idx in selected_layers:
+            global _VLA_QUANT_STEP
+            if quant_component == "pi05_action" and self.layer_idx == min(selected_layers):
+                _VLA_QUANT_STEP += 1
+            step = max(_VLA_QUANT_STEP, 0)
+            _vla_quant_log(f"{quant_component}_k_l{self.layer_idx}", step, key_states)
+            _vla_quant_log(f"{quant_component}_v_l{self.layer_idx}", step, value_states)
 
         attention_interface: Callable = eager_attention_forward
         if self.config._attn_implementation != "eager":

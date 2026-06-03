@@ -27,18 +27,111 @@ We follow this einsum axis naming convention:
 
 from collections.abc import Sequence
 import dataclasses
+import functools
+import os
 from typing import Literal, TypeAlias
 
 import einops
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 import openpi.models.lora as lora
 import openpi.shared.array_typing as at
 import openpi.training.sharding as sharding
 
 PALIGEMMA_VOCAB_SIZE = 257_152
+
+_VLA_QUANT_JAX_DUMPS: dict[str, np.ndarray] = {}
+_VLA_QUANT_JAX_CALL = 0
+
+
+def _vla_quant_jax_log(k, v, k_quant, v_quant) -> None:
+    dump_path = os.environ.get("VLA_QUANT_DUMP_NPZ")
+    if not dump_path:
+        return
+    global _VLA_QUANT_JAX_CALL
+    layer_stride = int(os.environ.get("VLA_QUANT_JAX_LAYER_STRIDE", "18"))
+    layer_offset = int(os.environ.get("VLA_QUANT_JAX_LAYER_OFFSET", "0"))
+    call = _VLA_QUANT_JAX_CALL
+    _VLA_QUANT_JAX_CALL += 1
+    if call % layer_stride != layer_offset:
+        return
+    step = call // layer_stride
+    max_steps = int(os.environ.get("VLA_QUANT_MAX_STEPS", "12"))
+    if step >= max_steps:
+        return
+    max_values = int(os.environ.get("VLA_QUANT_MAX_VALUES", "65536"))
+    tensors = [("pi05_jax_k", k), ("pi05_jax_v", v)]
+    if int(os.environ.get("VLA_QUANT_LIVE_BITS", "0")) > 0:
+        tensors += [("pi05_jax_k_quant", k_quant), ("pi05_jax_v_quant", v_quant)]
+    for component, tensor in tensors:
+        x = np.asarray(tensor, dtype=np.float32).reshape(-1)
+        if x.size > max_values:
+            stride = max(1, x.size // max_values)
+            x = x[::stride][:max_values]
+        _VLA_QUANT_JAX_DUMPS[f"{component}__step{step}"] = x
+    os.makedirs(os.path.dirname(dump_path), exist_ok=True)
+    np.savez_compressed(dump_path, **_VLA_QUANT_JAX_DUMPS)
+
+
+def _vla_fake_quantize(x, bits: int):
+    qmax = (2 ** (bits - 1)) - 1
+    scale = jnp.maximum(jnp.max(jnp.abs(x)) / qmax, jnp.asarray(1e-8, dtype=jnp.float32))
+    q = jnp.clip(jnp.round(x.astype(jnp.float32) / scale), -qmax, qmax)
+    return (q * scale).astype(x.dtype)
+
+
+@functools.lru_cache(maxsize=None)
+def _vla_hadamard_np(n: int) -> np.ndarray:
+    h = np.array([[1.0]], dtype=np.float32)
+    while h.shape[0] < n:
+        h = np.block([[h, h], [h, -h]]).astype(np.float32)
+    return h / np.sqrt(n)
+
+
+def _vla_wht(x):
+    n = x.shape[-1]
+    if n & (n - 1):
+        return x
+    h = jnp.asarray(_vla_hadamard_np(n), dtype=jnp.float32)
+    return jnp.einsum("...h,hg->...g", x.astype(jnp.float32), h)
+
+
+def _vla_lloyd_max_codebook(bits: int):
+    if bits == 2:
+        centroids = [-1.51041761, -0.45278003, 0.45278003, 1.51041761]
+        thresholds = [-0.98159882, 0.0, 0.98159882]
+    elif bits == 3:
+        centroids = [-2.1519457, -1.34390928, -0.75600528, -0.24509418, 0.24509418, 0.75600528, 1.34390928, 2.1519457]
+        thresholds = [-1.74792749, -1.04995728, -0.50054973, 0.0, 0.50054973, 1.04995728, 1.74792749]
+    elif bits == 4:
+        centroids = [
+            -2.73213659, -2.06850546, -1.61752422, -1.2557391,
+            -0.9419147, -0.65643072, -0.38784117, -0.12832426,
+            0.12832426, 0.38784117, 0.65643072, 0.9419147,
+            1.2557391, 1.61752422, 2.06850546, 2.73213659,
+        ]
+        thresholds = [
+            -2.40032103, -1.84301484, -1.43663166, -1.0988269,
+            -0.79917271, -0.52213595, -0.25808272, 0.0,
+            0.25808272, 0.52213595, 0.79917271, 1.0988269,
+            1.43663166, 1.84301484, 2.40032103,
+        ]
+    else:
+        raise ValueError(f"WHT+Lloyd-Max only supports 2, 3, or 4 bits, got {bits}")
+    return jnp.asarray(centroids, dtype=jnp.float32), jnp.asarray(thresholds, dtype=jnp.float32)
+
+
+def _vla_wht_lloyd_max_quantize(x, bits: int):
+    y = _vla_wht(x)
+    scale = jnp.maximum(jnp.sqrt(jnp.mean(y * y)), jnp.asarray(1e-8, dtype=jnp.float32))
+    z = y / scale
+    centroids, thresholds = _vla_lloyd_max_codebook(bits)
+    idx = jnp.sum(z[..., None] > thresholds, axis=-1)
+    y_hat = centroids[idx] * scale
+    return _vla_wht(y_hat).astype(x.dtype)
 
 
 @dataclasses.dataclass
@@ -212,6 +305,19 @@ class Attention(nn.Module):
             cache_k, cache_v = kv_cache
             k = jnp.concatenate([cache_k, k], axis=1)
             v = jnp.concatenate([cache_v, v], axis=1)
+
+        k_unquantized, v_unquantized = k, v
+        live_bits = int(os.environ.get("VLA_QUANT_LIVE_BITS", "0"))
+        if live_bits > 0:
+            if os.environ.get("VLA_QUANT_MODE", "wht_lloydmax") == "wht_lloydmax":
+                k = _vla_wht_lloyd_max_quantize(k, live_bits)
+                v = _vla_wht_lloyd_max_quantize(v, live_bits)
+            else:
+                k = _vla_fake_quantize(k, live_bits)
+                v = _vla_fake_quantize(v, live_bits)
+
+        if os.environ.get("VLA_QUANT_DUMP_NPZ"):
+            jax.debug.callback(_vla_quant_jax_log, k_unquantized, v_unquantized, k, v)
 
         q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.configs[0].num_kv_heads)
         logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
