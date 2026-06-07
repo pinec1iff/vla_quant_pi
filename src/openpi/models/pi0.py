@@ -1,10 +1,12 @@
 import logging
+import os
 
 import einops
 import flax.nnx as nnx
 import flax.nnx.bridge as nnx_bridge
 import jax
 import jax.numpy as jnp
+import numpy as np
 from typing_extensions import override
 
 from openpi.models import model as _model
@@ -14,6 +16,53 @@ import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
 
 logger = logging.getLogger("openpi")
+_VLA_PI0_DUMPS: dict[str, np.ndarray] = {}
+_VLA_PI0_CALLS: dict[str, int] = {}
+
+
+def _vla_quantvla_activation(x):
+    if (
+        os.environ.get("VLA_QUANT_MODE") != "quantvla_itq3s"
+        or os.environ.get("VLA_QUANT_SCOPE", "action_expert_mlp") != "full"
+        or int(os.environ.get("VLA_QUANT_LIVE_BITS", "0")) <= 0
+    ):
+        return x
+    bits = int(os.environ.get("VLA_QUANT_ACT_BITS", "8"))
+    if bits <= 0:
+        return x
+    qmax = (2 ** (bits - 1)) - 1
+    scale = jnp.maximum(jnp.max(jnp.abs(x.astype(jnp.float32))) / max(qmax, 1), jnp.asarray(1e-8, dtype=jnp.float32))
+    q = jnp.clip(jnp.round(x.astype(jnp.float32) / scale), -qmax, qmax)
+    return (q * scale).astype(x.dtype)
+
+
+def _vla_log_pi0(component: str, x, x_quant=None) -> None:
+    dump_path = os.environ.get("VLA_QUANT_DUMP_NPZ")
+    if not dump_path:
+        return
+
+    def _callback(orig, quant=None):
+        step = _VLA_PI0_CALLS.get(component, 0)
+        _VLA_PI0_CALLS[component] = step + 1
+        if step >= int(os.environ.get("VLA_QUANT_MAX_STEPS", "12")):
+            return
+        max_values = int(os.environ.get("VLA_QUANT_MAX_VALUES", "65536"))
+        tensors = [(component, orig)]
+        if quant is not None:
+            tensors.append((f"{component}_quant", quant))
+        for name, value in tensors:
+            flat = np.asarray(value, dtype=np.float32).reshape(-1)
+            if flat.size > max_values:
+                stride = max(1, flat.size // max_values)
+                flat = flat[::stride][:max_values]
+            _VLA_PI0_DUMPS[f"{name}__step{step}"] = flat
+        os.makedirs(os.path.dirname(dump_path), exist_ok=True)
+        np.savez_compressed(dump_path, **_VLA_PI0_DUMPS)
+
+    if x_quant is None:
+        jax.debug.callback(lambda orig: _callback(orig, None), x)
+    else:
+        jax.debug.callback(_callback, x, x_quant)
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -157,13 +206,19 @@ class Pi0(_model.BaseModel):
             ar_mask += [True]
 
         action_tokens = self.action_in_proj(noisy_actions)
+        action_tokens_quant = _vla_quantvla_activation(action_tokens)
+        if os.environ.get("VLA_QUANT_MODE") == "quantvla_itq3s" and int(os.environ.get("VLA_QUANT_LIVE_BITS", "0")) > 0:
+            _vla_log_pi0("pi05_action_tokens", action_tokens, action_tokens_quant)
+            action_tokens = action_tokens_quant
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
         if self.pi05:
             # time MLP (for adaRMS)
             time_emb = self.time_mlp_in(time_emb)
+            time_emb = _vla_quantvla_activation(time_emb)
             time_emb = nnx.swish(time_emb)
             time_emb = self.time_mlp_out(time_emb)
+            time_emb = _vla_quantvla_activation(time_emb)
             time_emb = nnx.swish(time_emb)
             action_expert_tokens = action_tokens
             adarms_cond = time_emb
@@ -267,6 +322,10 @@ class Pi0(_model.BaseModel):
             )
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            v_t_quant = _vla_quantvla_activation(v_t)
+            if os.environ.get("VLA_QUANT_MODE") == "quantvla_itq3s" and int(os.environ.get("VLA_QUANT_LIVE_BITS", "0")) > 0:
+                _vla_log_pi0("pi05_action_velocity", v_t, v_t_quant)
+                v_t = v_t_quant
 
             return x_t + dt * v_t, time + dt
 

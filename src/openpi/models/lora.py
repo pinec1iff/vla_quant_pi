@@ -1,11 +1,96 @@
 import math
+import os
 import re
 
 import flax.linen as nn
 import flax.struct as struct
+import jax
 import jax.numpy as jnp
+import numpy as np
 
 import openpi.shared.array_typing as at
+
+_VLA_QUANT_DUMPS: dict[str, np.ndarray] = {}
+_VLA_QUANT_CALLS: dict[str, int] = {}
+
+
+def _vla_uniform_quantize(x, bits: int):
+    if bits <= 0:
+        return x
+    qmax = (2 ** (bits - 1)) - 1
+    scale = jnp.maximum(jnp.max(jnp.abs(x.astype(jnp.float32))) / max(qmax, 1), jnp.asarray(1e-8, dtype=jnp.float32))
+    q = jnp.clip(jnp.round(x.astype(jnp.float32) / scale), -qmax, qmax)
+    return (q * scale).astype(x.dtype)
+
+
+def _vla_wht(x):
+    n = x.shape[-1]
+    if n & (n - 1):
+        return x
+    y = x.astype(jnp.float32)
+    width = 1
+    while width < n:
+        y = y.reshape(*y.shape[:-1], n // (2 * width), 2, width)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = jnp.concatenate([a + b, a - b], axis=-1).reshape(*x.shape[:-1], n)
+        width *= 2
+    return y / jnp.sqrt(jnp.asarray(n, dtype=jnp.float32))
+
+
+def _vla_itq3s_weight_reconstruct(w):
+    y = _vla_wht(w)
+    scale = jnp.maximum((2.0 / 3.0) * jnp.mean(jnp.abs(y.astype(jnp.float32))), 1e-8)
+    q = jnp.where(y > scale / 2, 1.0, jnp.where(y < -scale / 2, -1.0, 0.0))
+    return _vla_wht(q * scale).astype(w.dtype)
+
+
+def _vla_maybe_quantvla_dot(x, w, *, enabled: bool):
+    if (
+        not enabled
+        or os.environ.get("VLA_QUANT_MODE") != "quantvla_itq3s"
+        or int(os.environ.get("VLA_QUANT_LIVE_BITS", "0")) <= 0
+    ):
+        return x, w
+    act_bits = int(os.environ.get("VLA_QUANT_ACT_BITS", "8"))
+    weight_bits = int(os.environ.get("VLA_QUANT_WEIGHT_BITS", "3"))
+    xq = _vla_uniform_quantize(x, act_bits)
+    if weight_bits <= 0:
+        wq = w
+    elif weight_bits == 3:
+        wq = _vla_itq3s_weight_reconstruct(w)
+    else:
+        wq = _vla_uniform_quantize(w, weight_bits)
+    return xq, wq
+
+
+def _vla_log(component: str, x, x_quant=None) -> None:
+    dump_path = os.environ.get("VLA_QUANT_DUMP_NPZ")
+    if not dump_path:
+        return
+
+    def _callback(orig, quant=None):
+        step = _VLA_QUANT_CALLS.get(component, 0)
+        _VLA_QUANT_CALLS[component] = step + 1
+        if step >= int(os.environ.get("VLA_QUANT_MAX_STEPS", "12")):
+            return
+        max_values = int(os.environ.get("VLA_QUANT_MAX_VALUES", "65536"))
+        tensors = [(component, orig)]
+        if quant is not None:
+            tensors.append((f"{component}_quant", quant))
+        for name, value in tensors:
+            flat = np.asarray(value, dtype=np.float32).reshape(-1)
+            if flat.size > max_values:
+                stride = max(1, flat.size // max_values)
+                flat = flat[::stride][:max_values]
+            _VLA_QUANT_DUMPS[f"{name}__step{step}"] = flat
+        os.makedirs(os.path.dirname(dump_path), exist_ok=True)
+        np.savez_compressed(dump_path, **_VLA_QUANT_DUMPS)
+
+    if x_quant is None:
+        jax.debug.callback(lambda orig: _callback(orig, None), x)
+    else:
+        jax.debug.callback(_callback, x, x_quant)
 
 
 @struct.dataclass
@@ -92,6 +177,7 @@ class FeedForward(nn.Module):
     hidden_dim: int
     # If not None, apply LoRA to the weight.
     lora_config: LoRAConfig | None = None
+    quantize: bool = False
 
     def setup(self):
         self.w_gating = self.param(
@@ -123,21 +209,32 @@ class FeedForward(nn.Module):
     @nn.compact
     def __call__(self, x):
         dtype = x.dtype  # original dtype, could be half-precision
+        x_dot, w_gate0 = _vla_maybe_quantvla_dot(x, self.w_gating[0], enabled=self.quantize)
         ff_gate = self._dot(
-            x,
-            self.w_gating[0],
+            x_dot,
+            w_gate0,
             None if self.w_gating_lora is None else (self.w_gating_lora[0][0], self.w_gating_lora[1][0]),
         )
         gate_value = nn.gelu(ff_gate)
 
+        x_dot, w_gate1 = _vla_maybe_quantvla_dot(x, self.w_gating[1], enabled=self.quantize)
         ff1 = self._dot(
-            x,
-            self.w_gating[1],
+            x_dot,
+            w_gate1,
             None if self.w_gating_lora is None else (self.w_gating_lora[0][1], self.w_gating_lora[1][1]),
         )
         activations = gate_value * ff1
 
-        outputs = self._dot(activations, self.w_linear, self.w_linear_lora)
+        activations_dot, w_linear = _vla_maybe_quantvla_dot(
+            activations, self.w_linear, enabled=self.quantize
+        )
+        outputs = self._dot(activations_dot, w_linear, self.w_linear_lora)
+        if (
+            self.quantize
+            and os.environ.get("VLA_QUANT_MODE") == "quantvla_itq3s"
+            and int(os.environ.get("VLA_QUANT_LIVE_BITS", "0")) > 0
+        ):
+            _vla_log("pi05_mlp", x, outputs)
         assert outputs.dtype == dtype
         return outputs
 

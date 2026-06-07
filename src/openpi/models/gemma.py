@@ -308,11 +308,13 @@ class Attention(nn.Module):
 
         k_unquantized, v_unquantized = k, v
         live_bits = int(os.environ.get("VLA_QUANT_LIVE_BITS", "0"))
+        quant_mode = os.environ.get("VLA_QUANT_MODE", "wht_lloydmax")
+        quant_scope = os.environ.get("VLA_QUANT_SCOPE", "action_expert_mlp")
         if live_bits > 0:
-            if os.environ.get("VLA_QUANT_MODE", "wht_lloydmax") == "wht_lloydmax":
+            if quant_mode == "wht_lloydmax":
                 k = _vla_wht_lloyd_max_quantize(k, live_bits)
                 v = _vla_wht_lloyd_max_quantize(v, live_bits)
-            else:
+            elif quant_scope == "full":
                 k = _vla_fake_quantize(k, live_bits)
                 v = _vla_fake_quantize(v, live_bits)
 
@@ -427,6 +429,7 @@ class Block(nn.Module):
                     hidden_dim=config.mlp_dim,
                     name=_name("mlp", i),
                     lora_config=config.lora_configs.get("ffn"),
+                    quantize=i > 0,
                 )(x)
             out.append(x)
             gates.append(gate if x is not None else None)

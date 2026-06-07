@@ -36,6 +36,7 @@ class Args:
     )
     num_steps_wait: int = 10  # Number of steps to wait for objects to stabilize i n sim
     num_trials_per_task: int = 50  # Number of rollouts per task
+    task_limit: int = 0  # If positive, evaluate only the first N tasks.
 
     #################################################################################################################
     # Utils
@@ -52,7 +53,7 @@ def eval_libero(args: Args) -> None:
     # Initialize LIBERO task suite
     benchmark_dict = benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[args.task_suite_name]()
-    num_tasks_in_suite = task_suite.n_tasks
+    num_tasks_in_suite = min(task_suite.n_tasks, args.task_limit) if args.task_limit > 0 else task_suite.n_tasks
     logging.info(f"Task suite: {args.task_suite_name}")
 
     pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
