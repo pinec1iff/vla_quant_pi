@@ -315,8 +315,9 @@ class Attention(nn.Module):
                 k = _vla_wht_lloyd_max_quantize(k, live_bits)
                 v = _vla_wht_lloyd_max_quantize(v, live_bits)
             elif quant_scope == "full":
-                k = _vla_fake_quantize(k, live_bits)
-                v = _vla_fake_quantize(v, live_bits)
+                act_bits = int(os.environ.get("VLA_QUANT_ACT_BITS", "8"))
+                k = _vla_fake_quantize(k, act_bits)
+                v = _vla_fake_quantize(v, act_bits)
 
         if os.environ.get("VLA_QUANT_DUMP_NPZ"):
             jax.debug.callback(_vla_quant_jax_log, k_unquantized, v_unquantized, k, v)
