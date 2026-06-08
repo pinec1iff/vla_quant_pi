@@ -38,6 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import openpi.models.lora as lora
+import openpi.models.quant_stats as quant_stats
 import openpi.shared.array_typing as at
 import openpi.training.sharding as sharding
 
@@ -321,6 +322,9 @@ class Attention(nn.Module):
 
         if os.environ.get("VLA_QUANT_DUMP_NPZ"):
             jax.debug.callback(_vla_quant_jax_log, k_unquantized, v_unquantized, k, v)
+        if os.environ.get("VLA_QUANT_CHANNEL_STATS"):
+            quant_stats.maybe_log("pi05_jax_k", k_unquantized, k)
+            quant_stats.maybe_log("pi05_jax_v", v_unquantized, v)
 
         q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.configs[0].num_kv_heads)
         logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)

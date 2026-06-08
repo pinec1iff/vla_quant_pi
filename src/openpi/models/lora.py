@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import openpi.shared.array_typing as at
+import openpi.models.quant_stats as quant_stats
 
 _VLA_QUANT_DUMPS: dict[str, np.ndarray] = {}
 _VLA_QUANT_CALLS: dict[str, int] = {}
@@ -45,7 +46,7 @@ def _vla_itq3s_weight_reconstruct(w):
     return _vla_wht(q * scale).astype(w.dtype)
 
 
-def _vla_maybe_quantvla_dot(x, w, *, enabled: bool):
+def _vla_maybe_quantvla_dot(x, w, *, enabled: bool, component: str):
     if (
         not enabled
         or os.environ.get("VLA_QUANT_MODE") != "quantvla_itq3s"
@@ -61,6 +62,8 @@ def _vla_maybe_quantvla_dot(x, w, *, enabled: bool):
         wq = _vla_itq3s_weight_reconstruct(w)
     else:
         wq = _vla_uniform_quantize(w, weight_bits)
+    quant_stats.maybe_log(f"{component}_activation", x, xq)
+    quant_stats.maybe_log(f"{component}_weight", w, wq)
     return xq, wq
 
 
@@ -209,7 +212,9 @@ class FeedForward(nn.Module):
     @nn.compact
     def __call__(self, x):
         dtype = x.dtype  # original dtype, could be half-precision
-        x_dot, w_gate0 = _vla_maybe_quantvla_dot(x, self.w_gating[0], enabled=self.quantize)
+        x_dot, w_gate0 = _vla_maybe_quantvla_dot(
+            x, self.w_gating[0], enabled=self.quantize, component="pi05_mlp_gate0"
+        )
         ff_gate = self._dot(
             x_dot,
             w_gate0,
@@ -217,7 +222,9 @@ class FeedForward(nn.Module):
         )
         gate_value = nn.gelu(ff_gate)
 
-        x_dot, w_gate1 = _vla_maybe_quantvla_dot(x, self.w_gating[1], enabled=self.quantize)
+        x_dot, w_gate1 = _vla_maybe_quantvla_dot(
+            x, self.w_gating[1], enabled=self.quantize, component="pi05_mlp_gate1"
+        )
         ff1 = self._dot(
             x_dot,
             w_gate1,
@@ -226,7 +233,7 @@ class FeedForward(nn.Module):
         activations = gate_value * ff1
 
         activations_dot, w_linear = _vla_maybe_quantvla_dot(
-            activations, self.w_linear, enabled=self.quantize
+            activations, self.w_linear, enabled=self.quantize, component="pi05_mlp_output"
         )
         outputs = self._dot(activations_dot, w_linear, self.w_linear_lora)
         if (
